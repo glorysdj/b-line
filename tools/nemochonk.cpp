@@ -33,9 +33,11 @@ int main(int argc, char **argv) try {
   const bool time_verify = timing && string(timing) == "1";
   double start = now();
   printf("phase %.6f load\n", start);
+  const char *tp_env = std::getenv("XEN_NEMO_TP");
+  const int tp_width = tp_env && *tp_env ? stoi(tp_env) : 2;
   xenithium::nemochonk::Model native(argv[1], ctx, 0,
                                      std::getenv("XEN_NEMO_GRAPHS") && string(std::getenv("XEN_NEMO_GRAPHS")) == "1",
-                                     argc == 6 ? argv[5] : "", 0, v4);
+                                     argc == 6 ? argv[5] : "", 0, v4, 0, tp_width);
   xenithium::core::StepModel &model = native;
   printf("loaded %.5f\n", now() - start);
   set<string> seen;

@@ -147,16 +147,20 @@ int main() try {
   // The planner, the server and the runtime share one context ceiling. Per card: four attention blocks, one
   // cache row and one 32-row rank column per token.
   check(context_supported(kMaxContext) && !context_supported(kMaxContext + 1) && !context_supported(0) &&
-            context_supported(128, 128) && !context_supported(127, 128) && kMaxContext == 262144,
+            context_supported(128, 128) && !context_supported(127, 128) && kMaxContext == 1048576,
         "context ceiling");
-  check(4 * cache_bytes(false) * kMaxContext == 1342177280 && 4 * cache_bytes(true) * kMaxContext == 692060160,
-        "cache bytes per card at the ceiling");
+  check(4 * cache_bytes(false) * 262144LL == 1342177280 && 4 * cache_bytes(true) * 262144LL == 692060160 &&
+            cache_bytes(arch::nemochonk::KvMode::int4) == 404 &&
+            4 * cache_bytes(arch::nemochonk::KvMode::int4) * kMaxContext == 1694498816LL,
+        "cache bytes per card at 256K and 1M");
   for (int card = 0; card < 2; ++card)
     check(device_scratch(card, kMaxContext, 4, 14, 0, 0) - device_scratch(card, 32768, 4, 14, 0, 0) ==
               4 * int64_t(kPrefillRows) * (kMaxContext - 32768) * 4,
           "scratch grows by the rank columns only");
-  check(device_scratch(1, kMaxContext, 4, 12, 2, 2, 1024) - device_scratch(1, 32768, 4, 12, 2, 2, 1024) ==
-            128LL * (kMaxContext - 32768) * 4, "bounded sparse scratch");
+  check(device_scratch(1, 262144, 4, 12, 2, 2, 1024) - device_scratch(1, 32768, 4, 12, 2, 2, 1024) ==
+            128LL * (262144 - 32768) * 4, "bounded sparse scratch at 256K");
+  check(device_scratch(1, kMaxContext, 4, 12, 2, 2, 1024) - device_scratch(1, 524288, 4, 12, 2, 2, 1024) ==
+            32LL * (kMaxContext - 524288) * 4, "bounded sparse scratch at 1M");
   setenv("XEN_NEMO_BATCH", "1024", 1);
   check(nemochonk::configured_prefill_rows() == 1024, "physical prompt capacity");
   setenv("XEN_NEMO_BATCH", "1025", 1);
