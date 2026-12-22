@@ -47,6 +47,8 @@ using GdnTrace = StageTrace<static_cast<int>(GdnStage::kCount)>;
 
 struct GdnRowsScratch {
   float *yq = nullptr;  // [rows_max][qkvz.n]
+  gdn_bf16 *yq16 = nullptr;  // set: the int8 qkvz projection stored as bf16 here instead of yq (its readers round it to
+                             // bf16 first, so the same bits at half the bytes); may alias yq's memory. Not the int4 qkvz.
   float *ab = nullptr;  // [rows_max][ab_n]
   float *cv = nullptr;  // [rows_max + 4][conv_ch] conv outputs (bf16 values); only the v columns are written
   float *qn = nullptr;  // [rows_max + 4][key_w]
