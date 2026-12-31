@@ -6,6 +6,7 @@
 // projection replicated (bf16), q/k norms and the indexer norms replicated (raw bf16).
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -18,6 +19,11 @@ struct QsaSet {
   kernels::QsaShape shape;                          // card = 0; use shape_of(c)
   std::vector<int> layers;                          // the full-attention layers, ascending
   std::vector<std::vector<kernels::QsaWeights>> w;  // [card][layer] (default weights on other layers)
+  // LastKV (Config::lastkv_on): the consumers' adapters and donor caches, [card][layer] (w[c][l].lastkv points here; the
+  // donor's cache pointers are filled once the KV pool exists: set_lastkv_donor). Shared so copies of the set keep them.
+  std::shared_ptr<std::vector<std::vector<kernels::QsaLastKv>>> lastkv;
+  int lastkv_donor = -1;
+  void set_lastkv_donor(int card, const kernels::QsaCache &donor) const;
   kernels::QsaShape shape_of(int card) const {
     kernels::QsaShape s = shape;
     s.card = card;
