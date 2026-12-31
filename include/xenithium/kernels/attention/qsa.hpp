@@ -146,12 +146,14 @@ struct QsaShape {
 // instance, not built). qsa_decode / qsa_rows refuse any other shape.
 bool qsa_heads_built(const QsaShape &s);
 
+struct QsaLastKv;
 struct QsaWeights {
   DenseWeights qkv;  // int8 [q|gate of each head | the partner's q heads (the split) | k | v] of this card's heads x hidden
   DenseWeights idx;  // bf16 [iq 4 x 128 | ik 128] x hidden (replicated)
   DenseWeights o;    // int8 [hidden][hq x 256]: this card's k slice of o_proj
   const qsa_bf16 *q_norm = nullptr, *k_norm = nullptr;    // [256]
   const qsa_bf16 *iq_norm = nullptr, *ik_norm = nullptr;  // [128]
+  const QsaLastKv *lastkv = nullptr;  // a LastKV consumer layer (qsa_lastkv.cpp); null = plain QSA
 };
 
 // ---- cache --------------------------------------------------------------------------------------
@@ -174,6 +176,9 @@ struct QsaCache {
   // kQsaTreeAreaRows rows per kv head: a tree row r's K / V / scales sit at row tree_row0 + r hkv + kv head on every card
   // (its path is read from there; qsa_kv_move writes the accepted path into the owner's slots). -1 = none.
   int tree_row0 = -1;
+  // LastKV consumers (QsaLastKv): the K / V / scale rows' page table, [slots][slot_pages] like `pages`, a static ring
+  // (qsa_lastkv_ring_table); null = `pages` (every other layer). The compressed keys `kc` stay on `pages`.
+  const int32_t *kv_pages = nullptr;
 };
 inline constexpr size_t kQsaTreeKcElems = static_cast<size_t>(kMaxRows) * kQsaIdxDim;
 inline constexpr int kQsaTreeAreaRows = kMaxRows;  // step rows of QsaCache::tree_row0's area (per kv head)
@@ -219,6 +224,11 @@ struct QsaScratch {
   float *part = nullptr;     // [R][hkv][33][attn_grp][2 + 256]: tile max, sum, o
   qsa_bf16 *attn = nullptr;  // [R][hq x 256] gated attention = o_proj input
   float *partial = nullptr;  // [R][hidden]
+  // LastKV consumers (QsaWeights::lastkv): the donor-aligned queries [R][hq][2][256] (qsa_lastkv_q_elems) and the
+  // consumer's work area (qsa_lastkv_part_floats: partial states [R][hkv][33][attn_grp][kQsaLkvPart] = max, sum | o own
+  // 256 | o donor 512, the adapters' work rows, the split selection)
+  qsa_bf16 *lkv_q = nullptr;
+  float *lkv_part = nullptr;
   // Decode profiling (XEN_DEC_PROFILE, qsa_decode only): a cycle stamp (comm/wire.hpp stamp) after each stage before
   // QsaStage::out, word s for stage s (kQsaStamped words), so a profile splits the module into its stages; out (o_proj +
   // the cross-card sum) runs from the last stamp to the caller's next one. Null = no stamps.
@@ -401,5 +411,60 @@ int qsa_select_chunk(int bound);
 // one launch of a work-group per row at any bound: a provable floor of each row's 512th largest key from its items'
 // maxima, the keys at or above it compacted to SLM, the exact top-k on those (topk_wg.hpp, topk_long_wg).
 sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc);
+
+
+// ---- LastKV consumers (qsa_lastkv.cpp; docs/lastkv-qwen4.md) -------------------------------------------------------
+// A consumer QSA layer keeps its own K / V only for positions j > p - window and j < sink (its ring, QsaCache::kv_pages)
+// and reads the donor layer's K / V for its other selected positions. Per row (position p, the layer's own selection S,
+// scale 1/16), as LastKV's sliding_1c (lastkv/models/qwen4/qwen4_lastkv_modes.py, qwen4_multizone_fp32_reference):
+//   own j      s = q_h . k_own[j, kv(h)]                                   value v_own[j, kv(h)]            (256)
+//   donor j    s = q_hi[h,0] . k_don[j, 0] + q_hi[h,1] . k_don[j, 1]       value [v_don[j,0] | v_don[j,1]]  (512)
+//   one softmax over S; out_own (256), out_don (512) = the zones' P V, each bf16-rounded
+//   q_hi[h, i] = bf16([rope: a (q0, q1), (-b q0 + a q1) | nope: Mk[(i, .), (o, .)] q_nope + tanh(dq) rms])   o = kv(h)
+//   out = bf16(out_own + o_lin + tanh(do) rms(o_lin)), o_lin = bf16(out_don Mv[., (o, .)]); then the sigmoid gate
+// with the dynamic adapters dq = (silu(qn_u W1) * (qn_u W3)) W2, do = (silu(oh_u Wo1) * (qn_u Woq)) Wo2 (bf16 products),
+// qn_u / oh_u = q_nope / out_don scaled to unit rms. Adapters fp32 as stored, read as bf16 (LastKV's bf16 bmm).
+// One card (kv_ways 1), 16 q / 2 kv heads; decode rows (no draft trees) and prefill batches of pieces <= window rows.
+inline constexpr int kQsaLkvPart = 16 + 3 * kQsaDim;  // max, sum (16 floats) | o own [256] | o donor [512]
+struct QsaLastKv {
+  const float *rope_a = nullptr, *rope_b = nullptr;  // [2 donor i][2 group o][32]
+  const float *mk_nope = nullptr;                    // [2 x 192][2 x 192]: rows (i, f), cols (o, d)
+  const float *mv = nullptr;                         // [2 x 256][2 x 256]: rows (i, d_in), cols (o, d_out)
+  const float *dynq_w1 = nullptr, *dynq_w3 = nullptr, *dynq_w2 = nullptr;  // [16][192][R], [16][192][R], [16][R][384]
+  const float *dyno_w1 = nullptr, *dyno_wq = nullptr, *dyno_w2 = nullptr;  // [16][512][R], [16][192][R], [16][R][256]
+  int rank = 0;
+  int window = 0, sink = 0;
+  // bf16 copies on the card (qsa_lastkv_prepare; the reference rounds every adapter to bf16 for its bmm, so the same
+  // values): mk_t = Mk nope transposed [2 o][192 d][384 (i, f)]; the others as above
+  const qsa_bf16 *mk_t = nullptr, *mv_b = nullptr, *q1_b = nullptr, *q3_b = nullptr, *q2_b = nullptr, *o1_b = nullptr, *oq_b = nullptr,
+                 *o2_b = nullptr;
+  QsaCache donor;  // the donor layer's cache on this card (its K / V through its own page table)
+};
+size_t qsa_lastkv_q_elems(const QsaShape &s, int rows);
+size_t qsa_lastkv_part_floats(const QsaShape &s, int rows);  // the tiles' states + the adapters' work rows
+// The bf16 adapter copies of lk (alloc: device bytes, kept by the caller); once at load.
+void qsa_lastkv_prepare(sycl::queue &q, QsaLastKv &lk, const std::function<void *(size_t)> &alloc);
+// The consumers' ring: logical page lp of slot s -> s ring_pages + (lp < sink_pages ? lp : sink_pages + (lp - sink_pages) % win_pages),
+// win_pages = the pages a step of up to window rows reads and writes (2 window - 1 positions). Host table, [slots][slot_pages].
+int qsa_lastkv_ring_pages(int window, int sink);
+std::vector<int32_t> qsa_lastkv_ring_table(int slots, int slot_pages, int window, int sink);
+// The consumer's attention after prep / score / select (decode_middle, qsa_rows), three steps:
+//   qsa_lastkv_begin  q_hi, and the selection split: blocks wholly in the own zone (qsa_lastkv_sel), the block
+//                     straddling the window's edge, blocks wholly in the donor zone
+//   the base attention (attn_kv) over the own list, K / V through the ring (QsaCache::pages = kv_pages): sc.part
+//   qsa_lastkv_end    the donor blocks on XMX, the straddling block (SIMT, both zones), the fold with the base's tile
+//                     groups (base_tpw tiles each), the adapters and the gate -> sc.attn
+struct QsaLkvSel {
+  int32_t *sel, *sel_n;
+};
+QsaLkvSel qsa_lastkv_sel(const QsaScratch &sc, int rows);
+sycl::event qsa_lastkv_begin(sycl::queue &q, const QsaShape &s, int rows, const QsaCache &c, const int32_t *rec, int stride, int seg_rows,
+                             const QsaScratch &sc, const QsaLastKv &lk);
+// The three steps (qsa.cpp): K / V of the consumer through c.kv_pages, tpw = the base attention's tiles per work-group (1, or
+// kQsaPfTiles in prefill batches); the result in sc.attn.
+sycl::event qsa_lastkv_attention(sycl::queue &q, const QsaShape &s, int rows, int ldy, const QsaCache &c, const int32_t *rec, int stride,
+                                 int seg_rows, const QsaScratch &sc, const QsaLastKv &lk, int tpw);
+sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy, const QsaCache &c, const int32_t *rec, int stride, int seg_rows,
+                           const QsaScratch &sc, const QsaLastKv &lk, int base_tpw);
 
 }  // namespace xenithium::kernels
