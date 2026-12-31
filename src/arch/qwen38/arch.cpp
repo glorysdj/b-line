@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <map>
 #include <sstream>
@@ -29,6 +30,9 @@ bool family_of(const ModelConfig &mc, Family *out) {
     if (out) *out = f;
     return true;
   };
+  // LastKV-Qwen4 (ZefanCai/LastKV-Qwen4-Preview): a 1-KV retrofit of Qwen4-35B-A3B exported under the qwen4_exp
+  // names (model_type qwen4_exp, Qwen4ExpForConditionalGeneration) with lastkv_* keys in text_config: Qwen4's family.
+  if (mc.text().get("lastkv_donor_layers")) return set(Family::qwen4_moe);
   if (mc.model_type() == "qwen4_exp") return set(Family::qwen4_exp);
   if (mc.model_type() == "qwen4_moe") return set(Family::qwen4_moe);
   for (const auto &a : mc.architectures()) {
@@ -36,6 +40,22 @@ bool family_of(const ModelConfig &mc, Family *out) {
     if (a.rfind("Qwen4Moe", 0) == 0) return set(Family::qwen4_moe);
   }
   return false;
+}
+
+int Config::LastKv::live(int layers) const {
+  return static_cast<int>(std::count_if(consumers.begin(), consumers.end(), [&](int l) { return l < layers; }));
+}
+
+int Config::LastKv::consumer_index(int layer) const {
+  for (size_t i = 0; i < consumers.size(); ++i)
+    if (consumers[i] == layer) return static_cast<int>(i);
+  return -1;
+}
+
+bool Config::lastkv_on() const {
+  if (!lastkv.present) return false;
+  const char *e = std::getenv("XEN_LASTKV");
+  return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0));
 }
 
 int Config::full_layers() const {
@@ -72,7 +92,7 @@ Config Config::parse(const ModelConfig &mc) {
   c.rms_eps = ModelConfig::need_num(t, "rms_norm_eps");
   c.tie_embeddings = ModelConfig::need_bool(t, "tie_word_embeddings");
   for (const auto &s : ModelConfig::need_strs(t, "layer_types")) {
-    if (s == "full_attention") c.full_attention.push_back(true);
+    if (s == "full_attention" || s == "indexed_attention") c.full_attention.push_back(true);  // indexed: LastKV's export name
     else if (s == "linear_attention") c.full_attention.push_back(false);
     else invariant("unknown layer type '" + s + "'");
   }
@@ -160,6 +180,29 @@ Config Config::parse(const ModelConfig &mc) {
       c.eos.push_back(static_cast<int64_t>(e->num));
   }
 
+  if (t.get("lastkv_donor_layers")) {  // LastKV-Qwen4 (Config::LastKv)
+    LastKv &k = c.lastkv;
+    k.present = true;
+    auto refuse = [](const std::string &what) { invariant("LastKV: " + what + " (this build runs the exported LastKV-Qwen4 configuration only)"); };
+    const auto donors = ModelConfig::need_ints(t, "lastkv_donor_layers");
+    if (donors.size() != 1) refuse("lastkv_donor_layers must name one donor layer");
+    k.donor = as_int(donors[0], "lastkv_donor_layers");
+    const json::Value *map = t.get_object("lastkv_consumer_to_donor");
+    if (!map) refuse("lastkv_consumer_to_donor missing");
+    for (const auto &m : map->obj) {
+      if (!m.second.is_number() || static_cast<int>(m.second.num) != k.donor) refuse("consumer " + m.first + " reads another donor");
+      k.consumers.push_back(std::stoi(m.first));
+    }
+    std::sort(k.consumers.begin(), k.consumers.end());
+    k.chunk = as_int(ModelConfig::need_int(t, "lastkv_chunk_size"), "lastkv_chunk_size");
+    k.sink = as_int(ModelConfig::int_or(t, "lastkv_sink_tokens", 0), "lastkv_sink_tokens");
+    k.dyn_rank = as_int(ModelConfig::int_or(t, "lastkv_dyn_rank", 0), "lastkv_dyn_rank");
+    if (ModelConfig::str_or(t, "lastkv_prev_chunk_mode", "blend") != "sliding_1c") refuse("lastkv_prev_chunk_mode must be sliding_1c");
+    if (const json::Value *b = t.get("lastkv_use_prev_chunk_blend"); b && b->is_bool() && b->b) refuse("lastkv_use_prev_chunk_blend must be false");
+    for (const char *key : {"lastkv_keep_own_indexer", "lastkv_use_cross_head_dual_donor", "lastkv_use_dyn_adapter"})
+      if (const json::Value *b = t.get(key); !b || !b->is_bool() || !b->b) refuse(std::string(key) + " must be true");
+  }
+
   // ---- invariants the engine's kernels and budget rely on ----
   if (static_cast<int>(c.full_attention.size()) != c.layers) invariant("layer_types has a different length than num_hidden_layers");
   for (int l = 0; l < c.layers; ++l)
@@ -189,6 +232,17 @@ Config Config::parse(const ModelConfig &mc) {
   if (c.idx_budget % c.idx_compress) invariant("indexer_budget not a multiple of indexer_compress_ratio");
   if (c.tie_embeddings) invariant("tied embeddings are not expected in this family");
   c.ple_layer = c.ple_layer_ids.empty() ? -1 : c.ple_layer_ids[0] - 1;  // config numbers PLE layers from 1
+  if (c.lastkv.present) {
+    const LastKv &k = c.lastkv;
+    auto full = [&](int l) { return l >= 0 && l < c.layers && c.full_attention[l]; };
+    if (!full(k.donor)) invariant("LastKV: donor layer " + std::to_string(k.donor) + " is not a full-attention layer");
+    if (k.consumers.empty()) invariant("LastKV: no consumer layers");
+    for (const int l : k.consumers)  // consumers past the last layer: a truncated view (reference checks), skipped
+      if (l < c.layers && (!full(l) || l == k.donor)) invariant("LastKV: consumer layer " + std::to_string(l) + " is not a full-attention layer other than the donor");
+    if (c.kv_heads != 2) invariant("LastKV: the cross-head dual donor pairs exactly 2 kv heads");
+    if (k.chunk <= 0 || k.chunk % 64 || k.sink < 0 || k.sink % 64) invariant("LastKV: lastkv_chunk_size > 0 and lastkv_sink_tokens multiples of 64 (KV pages)");
+    if (k.dyn_rank <= 0) invariant("LastKV: lastkv_dyn_rank > 0");
+  }
   return c;
 }
 
@@ -261,6 +315,7 @@ class Qwen38 final : public model::Arch {
     model::TensorRole r;
     std::string_view s = name;
     if (eat(s, "lm_head.")) return {Component::lm_head, -1, -1};
+    if (eat(s, "blend_params.")) return {Component::attention, -1, -1};  // LastKV's consumer adapters (Config::LastKv)
     if (eat(s, "model.visual.")) return {Component::vision, -1, -1};
     if (eat(s, "mtp.") || eat(s, "model.mtp.")) return {Component::mtp, -1, -1};
     if (!eat(s, kPrefix)) return r;
@@ -438,6 +493,22 @@ class Qwen38 final : public model::Arch {
         warnings->push_back(buf);
       }
     }
+    if (c_.lastkv.present) {  // LastKV adapters, fp32, first axis = the consumer's index (blend_params.*)
+      const int64_t n = static_cast<int64_t>(c_.lastkv.consumers.size()), Q = c_.q_heads, R = c_.lastkv.dyn_rank;
+      const int64_t rot = static_cast<int64_t>(c_.partial_rotary * c_.head_dim + 0.5), nope = c_.head_dim - rot;
+      const int64_t KV = c_.kv_heads, D = c_.head_dim;
+      const std::string P = "blend_params.";
+      want(P + "mk_rope_a_hi", DType::f32, {n, KV, KV, rot / 2});
+      want(P + "mk_rope_b_hi", DType::f32, {n, KV, KV, rot / 2});
+      want(P + "mk_nope_hi", DType::f32, {n, KV * nope, KV * nope});
+      want(P + "mv_hi", DType::f32, {n, KV * D, KV * D});
+      want(P + "dynq_w1", DType::f32, {n, Q, nope, R});
+      want(P + "dynq_w3", DType::f32, {n, Q, nope, R});
+      want(P + "dynq_w2", DType::f32, {n, Q, R, KV * nope});
+      want(P + "dyno_w1", DType::f32, {n, Q, KV * D, R});
+      want(P + "dyno_wq", DType::f32, {n, Q, nope, R});
+      want(P + "dyno_w2", DType::f32, {n, Q, R, D});
+    }
     // MTP drafter: config may declare layers the checkpoint does not ship.
     size_t mtp = 0, other = 0, vision = 0;
     std::map<std::string, int> other_names;
@@ -527,6 +598,9 @@ class Qwen38 final : public model::Arch {
         add(L(l, "self_attn.indexer.index_qk_proj.weight"), S::Split::replicate, S::Store::bf16, A, l);
         add(L(l, "self_attn.indexer.q_layernorm.weight"), S::Split::replicate, S::Store::raw, A, l);
         add(L(l, "self_attn.indexer.k_layernorm.weight"), S::Split::replicate, S::Store::raw, A, l);
+        if (c_.lastkv_on() && l == c_.lastkv.consumers.front())  // LastKV's adapters (every consumer's, first axis), fp32 as stored
+          for (const char *n : {"mk_rope_a_hi", "mk_rope_b_hi", "mk_nope_hi", "mv_hi", "dynq_w1", "dynq_w3", "dynq_w2", "dyno_w1", "dyno_wq", "dyno_w2"})
+            add(std::string("blend_params.") + n, S::Split::replicate, S::Store::raw, A, l);
       } else {
         const auto G = Component::linear_attention;
         // q | k | v (by head) with z appended (int8, one GEMM); a and b raw bf16 rows (two dots
