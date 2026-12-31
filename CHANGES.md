@@ -18,6 +18,11 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+### LastKV-Qwen4 preview (unreleased, 31 Dec 2026)
+
+- **LastKV-Qwen4-Preview on one card (`qwen38` / `qwen4_moe`):** a config with `lastkv_donor_layers` loads as Qwen4 with the 9 consumer QSA layers attending as LastKV's `sliding_1c` (own window 2048 + sink 1024 from a per-slot ring, the donor layer 27's K / V for the rest, cross-head dual donor and rank-128 dynamic adapters from `blend_params.*`). New kernels `qsa_lastkv.cpp` (q_hi, the selection split, the donor attention on XMX, the fold and adapters); the own zone runs the unchanged base QSA attention. KV per token 1,448 B instead of 8,720 B (int8-v4): the 1M-token pool of 4 x 262,144 slots is 1.55 GiB instead of 8.52 GiB on a B70. `XEN_LASTKV=0` runs the bake as plain Qwen4. One card, no drafters / prefix snapshots / KV lending, prefill pieces <= 2048 (the server enforces them). See `docs/lastkv-qwen4.md`.
+- **Tests:** `xenithium-test-qsa-lastkv` (GPU, synthetic caches vs a host reference of LastKV's arithmetic); `tools/lastkv_ref/lastkv_ref.py` (transformers reference with LastKV's consumer patched in, for `xenithium-probe --lp-ref` / `cmp-hidden`). Base paths unchanged: `xenithium-test-qsa`, `xenithium-test-qwen4-host` pass; non-LastKV checkpoints never reach the new code.
+
 ### B-Line `v1.5.13.1` — Dual `12 GB` B580 / `16 GB` B50 `TP=2` Auto-Support & Single-GPU `XEN_TP=1` Fix (28 Dec 2026)
 
 - **Dual `12 GB` Arc B580 & `16 GB` Arc Pro B50 (`TP=2`) Out-of-the-Box Support:** Added `models/presets/qwen4-35b-a3b-small12-tp2.env` and `models/presets/qwen4-35b-a3b-small16-tp2.env` (`XEN_VISION=0`, `XEN_PREFILL_CHUNK=1024`, `XEN_KV_POOL_TOKENS=131072`/`262144`, `XEN_SLOTS=4`/`8`, `XEN_RESERVE=0.75`, `DBlaze-V4`, auto hot/cold experts). `scripts/b70/serve-2card.sh` now auto-detects dual `12 GB` (`B580`/`B570`) or `16 GB` (`Pro B50`) setups with zero extra flags, and `scripts/install.sh --copies-of 2` / `scripts/bline-ctl.sh` wire `SMALL=12`/`16` automatically (`scripts/bline-recommend.py` updated to allow 2-card small-card TP2).
