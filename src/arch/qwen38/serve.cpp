@@ -271,6 +271,17 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   mo.kv_pool_tokens = o.kv_pool_tokens >= 0 ? o.kv_pool_tokens : serve::shared_pool_auto(o.slots, o.context, Config::parse(cfg).max_positions);
   mo.kv_pool_fill = o.kv_pool_tokens < 0;  // auto: also the VRAM every routed expert leaves (ModelOptions::kv_pool_fill)
   mo.snap_gib = o.prefix_cache ? o.prefix_cache_gib : 0;  // the prefix cache's snapshot store
+  if (const auto lc = Config::parse(cfg); lc.lastkv_on()) {
+    // LastKV (one card): the consumers' K / V live in a per-slot ring of the last chunk + the sink (the prefix cache's
+    // snapshots carry it), so no KV lending, no Tier-2 spill (both move pool pages only), no drafters, and prefill pieces
+    // of at most one chunk (each query's window then still sits in the ring; the same result for every piece size <= chunk)
+    if (o.tp != 1) throw serve::OptionError("LastKV (lastkv_donor_layers): one card only (--tp 1); XEN_LASTKV=0 runs the base attention");
+    if (mo.kv_lend || !mo.mtp_dir.empty() || !mo.dflash_dir.empty() || !o.kv_spill_dir.empty())
+      std::fprintf(stderr, "server: LastKV: KV lending, the Tier-2 KV spill and drafters are off\n");
+    mo.kv_lend = false;
+    mo.mtp_dir.clear(), mo.dflash_dir.clear();
+    mo.prefill_chunk = std::min(mo.prefill_chunk, lc.lastkv.chunk);
+  }
   mo.mtp_vocab = o.draft_vocab;  // the drafter's lm_head on the draft vocabulary (0 = all)
   mo.rank_file = (sc.applies && !sc.hot_rank.empty()) ? sc.hot_rank : o.hot_rank;  // read when it exists (the placement), recorded while serving
   mo.moe_cpu.mode = (sc.applies && !sc.moe_cpu.empty()) ? sc.moe_cpu : o.moe_cpu;  // the decode MoE's CPU path for cold experts

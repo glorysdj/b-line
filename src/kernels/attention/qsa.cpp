@@ -116,6 +116,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
   float *ksp = c.ks, *vsp = c.vs;
   int32_t *nblk = sc.nblk;
   const int32_t *pages0 = c.pages, *rec = sw.rec;
+  const int32_t *kv_pages0 = c.kv_pages ? c.kv_pages : c.pages;  // LastKV consumers: K / V through their ring
   const int slot_pages = c.slot_pages, rstride = sw.stride, seg_rows = sw.seg_rows;
   const bf16 *qnw = w.q_norm, *knw = w.k_norm, *iqw = w.iq_norm, *ikw = w.ik_norm;
   const bf16 *rrows = s.rope_rows;  // the call's own rope rows (null: the table)
@@ -136,6 +137,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
       if constexpr (TREE) tr = tree_row(rec, rstride, sr);
       const int vpos = tr.vp;
       const int32_t *pages = pages0 + static_cast<size_t>(sr.slot) * slot_pages;
+      const int32_t *kvpg = kv_pages0 + static_cast<size_t>(sr.slot) * slot_pages;
       bf16 *ring = ring0 + static_cast<size_t>(sr.slot) * kQsaRing * kID;
       // the segment's rope delta (records: word kSegRope, a YaRN tier's first table row; a bare position word: 0)
       const int rdelta = rstride >= kSegRec ? rec[sr.seg * rstride + kSegRope] : 0;
@@ -190,7 +192,7 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
         const int kh = u - aq;
         size_t slot;
         if (ways == 1) {
-          slot = (static_cast<size_t>(pages[p >> 6]) * hkv + kh) * kQsaPage + (p & 63);
+          slot = (static_cast<size_t>(kvpg[p >> 6]) * hkv + kh) * kQsaPage + (p & 63);
         } else if (TREE && tr.tree) {
           slot = static_cast<size_t>(tree_row0) + static_cast<size_t>(r) * hkv + kh;  // the step area, every card
         } else if (p % ways == side) {
@@ -1483,6 +1485,24 @@ sycl::event attn_kv(sycl::queue &q, const QsaShape &s, int rows, const QsaCache 
   if (s.lgrp() == 8) return attn_kv_g<8, TREE>(q, s, rows, c, sw, sc, tpw);
   return s.lgrp() == 6 ? attn_kv_g<6, TREE>(q, s, rows, c, sw, sc, tpw) : attn_kv_g<12, TREE>(q, s, rows, c, sw, sc, tpw);
 }
+// A LastKV consumer (qsa_lastkv.cpp): q_hi and the selection split, the base attention over the blocks wholly in the own
+// zone (K / V through the ring table), then the rest's two-zone tiles, the fold, the adapters and the gate.
+}  // namespace
+
+sycl::event qsa_lastkv_attention(sycl::queue &q, const QsaShape &s, int rows, int ldy, const QsaCache &c, const int32_t *rec, int stride,
+                                 int seg_rows, const QsaScratch &sc, const QsaLastKv &lk, int tpw) {
+  const SegW sw{rec, stride, seg_rows};
+  qsa_lastkv_begin(q, s, rows, c, sw.rec, sw.stride, sw.seg_rows, sc, lk);
+  QsaScratch u = sc;
+  const QsaLkvSel ls = qsa_lastkv_sel(sc, rows);
+  u.sel = ls.sel, u.sel_n = ls.sel_n;
+  QsaCache cc = c;
+  cc.pages = c.kv_pages;
+  attn_kv(q, s, rows, cc, sw, u, tpw);
+  return qsa_lastkv_end(q, s, rows, ldy, c, sw.rec, sw.stride, sw.seg_rows, sc, lk, tpw);
+}
+
+namespace {
 // XEN_DEC_PROFILE: the stage's stamp word (QsaScratch::stamps), when the caller asked for stamps (stamp_stage)
 // sel_n_of_blocks: every row's selected-block count, min(complete blocks, 512)
 sycl::event sel_n_of_blocks(sycl::queue &q, int rows, const int32_t *nblk, int32_t *sel_n) {
@@ -1523,6 +1543,12 @@ void decode_middle(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights
     stamp_stage(q, sc, QsaStage::score);
     e.select = qsa_select(q, rows, sc.score, stride, sc.nblk, std::max(1, blk_bound), sc, &e.merge_sel);
     stamp_stage(q, sc, QsaStage::select);
+  }
+  if (w.lastkv) {  // a LastKV consumer: both zones, the adapters and the gate (qsa_lastkv.cpp)
+    if (TREE) throw std::invalid_argument("qsa_decode: LastKV consumer layers run chain steps only (no draft trees)");
+    e.attn = e.merge = qsa_lastkv_attention(q, s, rows, w.qkv.n, c, sw.rec, sw.stride, sw.seg_rows, sc, *w.lastkv, 1);
+    stamp_stage(q, sc, QsaStage::attention);
+    return;
   }
   e.attn = attn_kv<TREE>(q, s, rows, c, sw, sc);
   if (s.kv_ways() > 1) {
@@ -1860,6 +1886,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   static_assert(kQsaRowsBatch % kM == 0, "batches start on a 4-row slice");
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  if (w.lastkv) {  // LastKV consumers: one card, every member's rows within one window (its own zone stays in the ring)
+    if (s.cards != 1 || s.kv_ways() > 1 || rs.between || rs.pend) throw std::invalid_argument("qsa_rows: LastKV consumers run on one card");
+    if (!sc.lkv_q || !sc.lkv_part) throw std::invalid_argument("qsa_rows: LastKV scratch lkv_q / lkv_part (kQsaRowsBatch rows)");
+    for (const QsaMember &mb : group ? mem : std::span<const QsaMember>())
+      if (mb.m > w.lastkv->window) throw std::invalid_argument("qsa_rows: a LastKV member of more rows than lastkv_chunk_size");
+    if (m > w.lastkv->window && !group) throw std::invalid_argument("qsa_rows: LastKV prefill pieces of at most lastkv_chunk_size rows");
+  }
   const int out_from = rs.out_from;
   if (out_from < 0 || out_from > m || (out_from > 0 && (s.cards != 1 || group || rs.between || s.kv_ways() > 1 || (out_from < m && out_from % kQsaRowsBatch))))
     throw std::invalid_argument("qsa_rows: out_from (one card, one member, a 64-row batch's first row)");
@@ -1969,6 +2002,10 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
       for (int sb = b; sb < b + rows; sb += kQsaRowsBatch) select_rows(sb, std::min(kQsaRowsBatch, b + rows - sb));
     if (whole) continue;
     const QsaScratch u = batch_of(b);
+    if (w.lastkv) {  // the two-zone attention + adapters + gate of the batch (qsa_lastkv.cpp), its rows' q / sel / y / attn
+      e.attn = e.merge = traced(QsaStage::attention, qsa_lastkv_attention(q, s, rows, w.qkv.n, c, pos.rec, pos.stride, pos.seg_rows, u, *w.lastkv, tpw));
+      continue;
+    }
     e.attn = traced(QsaStage::attention, attn_kv(q, s, rows, c, pos, u, tpw));
     if (split)  // the batch's states to the partner / pend
       e.merge = traced(QsaStage::attention, merge_send(q, s, rows, pos, u.part, u.sel_n, rs.pend, rs.pair, rs.pair_parity, b));

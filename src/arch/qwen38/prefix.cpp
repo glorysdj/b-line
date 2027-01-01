@@ -6,7 +6,8 @@
 // the calls around it: a save gathers the pieces into a device staging buffer and copies it to pinned host memory in one
 // transfer (nothing waits); a restore copies host -> staging -> the pieces. A fork copies the source's KV pages below the
 // snapshot (every QSA layer's K / V / scales / compressed keys and the drafter's) into the destination's pages with
-// kernels:kv_copy_pages, then restores.
+// kernels:kv_copy_pages, then restores. LastKV consumers keep their K / V in a per-slot ring, not on pages: the snapshot
+// carries the slot's ring (restore and fork put it back whole) and a fork copies only their compressed keys' pages.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <algorithm>
 #include <cstdio>
@@ -36,6 +37,22 @@ std::vector<std::pair<void *, size_t>> Model::snap_pieces(int c, int slot) const
   }
   const size_t ring = static_cast<size_t>(k::kQsaRing) * k::kQsaIdxDim;
   for (int l : qs_.layers) v.push_back({K.qc[static_cast<size_t>(l)].ring + s * ring, ring * 2});
+  if (qs_.lastkv) {  // LastKV consumers: the slot's whole K / V ring (sink + window pages; not on the pool's pages)
+    const k::QsaShape sh = qs_.shape_of(c);
+    const size_t rp = static_cast<size_t>(k::qsa_lastkv_ring_pages(cfg_.lastkv.chunk, cfg_.lastkv.sink));
+    const size_t kb = k::qsa_page_kv_bytes(sh), vb = k::qsa_page_v_bytes(sh);
+    const size_t ksb = k::qsa_page_scale_floats(sh) * 4, vsb = k::qsa_page_vscale_floats(sh) * 4;
+    for (int l : qs_.layers) {
+      if (cfg_.lastkv.consumer_index(l) < 0) continue;
+      const k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
+      v.push_back({cc.k + s * rp * kb, rp * kb});
+      v.push_back({cc.v + s * rp * vb, rp * vb});
+      if (k::qsa_kv_scaled(sh.kv)) {  // (by the dtype: snap_bytes sizes the store before the ring is allocated)
+        v.push_back({reinterpret_cast<char *>(cc.ks) + s * rp * ksb, rp * ksb});
+        v.push_back({reinterpret_cast<char *>(cc.vs) + s * rp * vsb, rp * vsb});
+      }
+    }
+  }
   v.push_back({K.ple_st.ring + s * K.ple_st.slot_elems, K.ple_st.slot_elems * 2});
   if (mtp_) v.push_back({mtp_->cards[static_cast<size_t>(c)].qc.ring + s * ring, ring * 2});
   if (dflash_)  // the DFlash drafter's context rings (per slot, not paged: a fork restores them)
@@ -242,6 +259,10 @@ void Model::snap_fork(int dst, int src, int id) {
     q.memcpy(fork_pages_[c], pairs.data(), pairs.size() * 4);
     std::vector<k::KvPageBuf> bufs;
     auto add = [&](const k::QsaCache &cc, const k::QsaShape &sh) {
+      if (cc.kv_pages) {  // a LastKV consumer: only its compressed keys are on pool pages (its K / V ring: the snapshot)
+        bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
+        return;
+      }
       bufs.push_back({cc.k, k::qsa_page_kv_bytes(sh)});
       bufs.push_back({cc.v, k::qsa_page_v_bytes(sh)});
       if (cc.ks && cc.vs) {

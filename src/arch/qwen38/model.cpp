@@ -52,6 +52,7 @@ double since_s(std::chrono::steady_clock::time_point t0) {
 double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
 
 constexpr double kGiB = 1073741824.0;
+constexpr int kLkvPfBatch = 256;  // LastKV prefill: rows per attention batch (a multiple of 64; XEN_QSA_PF_BATCH overrides)
 
 // Free VRAM per card (sysman, bytes); empty when any card does not report it.
 std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards) {
@@ -120,6 +121,13 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
   cfg_.apply_moe_topk(opt.moe_topk, opt.moe_topk_norm);  // opt-in; unset = the checkpoint's top-k, nothing changes
+  if (cfg_.lastkv_on()) {  // LastKV: one card, prefill pieces within one window, no drafters / KV lending (snapshots carry the ring)
+    if (nc_ != 1) throw std::invalid_argument("qwen38 model: LastKV runs on one card (XEN_LASTKV=0: the base attention)");
+    if (opt.prefill_chunk > cfg_.lastkv.chunk)
+      throw std::invalid_argument("qwen38 model: LastKV needs prefill_chunk <= lastkv_chunk_size (" + std::to_string(cfg_.lastkv.chunk) + ")");
+    if (!opt.mtp_dir.empty() || !opt.dflash_dir.empty() || opt.kv_lend)
+      throw std::invalid_argument("qwen38 model: LastKV runs without drafters and KV lending");
+  }
   if (cfg_.wfmt == ExpertFormat::w8r1) {  // int8-row experts (W8A16): the forms their kernels have
     auto refuse = [](const std::string &what) {
       throw std::invalid_argument("qwen38 model: this checkpoint's experts are int8 rows (w8r1, W8A16): " + what);
@@ -536,6 +544,16 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     sc.part = static_cast<float *>(dev(k::qsa_part_floats(qsh, buf_rows_) * 4));
     sc.attn = static_cast<bf16 *>(dev(R8 * qsh.o_k() * 2));
     sc.partial = static_cast<float *>(dev(R8 * H * 4));
+    if (qs_.lastkv) {  // LastKV consumers: q_hi and the two-zone tiles' states (qsa_lastkv.cpp)
+      // decode steps and the prefill's row batches (XEN_QSA_PF_BATCH rows: the prefill's attention batches, LastKV's too)
+      int lr = std::max(static_cast<int>(R8), kLkvPfBatch);
+      if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) lr = std::max(lr, static_cast<int>(std::atol(e)));
+      sc.lkv_q = static_cast<bf16 *>(dev(k::qsa_lastkv_q_elems(qsh, lr) * 2));
+      sc.lkv_part = static_cast<float *>(dev(k::qsa_lastkv_part_floats(qsh, lr) * 4));
+      q.wait();
+      for (auto &x : (*qs_.lastkv)[static_cast<size_t>(c)])  // the adapters' bf16 copies (once)
+        if (x.rank > 0) k::qsa_lastkv_prepare(q, x, [&](size_t b) { return dev(b); });
+    }
     if (qsh.kv_ways() > 1) {  // the KV split by tokens: the pair's merge states and its mailbox (a region per QSA layer + the MTP layer's)
       const int regions = static_cast<int>(qs_.layers.size()) + 1;
       kv_pair_region_words_ = k::qsa_pair_words(static_cast<int>(R8), qsh.hq());
@@ -752,7 +770,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows at
         // the 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and for 64 rows at the decode's tiling
         // (XEN_QSA_PF_TILES=1, 33 slots)
-        size_t pb = B;
+        // (LastKV: 256 by default: its consumers run ~10 more launches a batch; 32K prefill 4,459 -> 4,327 ms on a B70, the
+        // same bits; the partials take ~1.6 MB a row, kLkvPfBatch rows of them in the card's scratch)
+        size_t pb = qs_.lastkv ? std::min(static_cast<size_t>(kLkvPfBatch), (rows + B - 1) / B * B) : B;
         if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) {
           const long v = std::atol(e);
           if (v < static_cast<long>(B) || v % static_cast<long>(B)) throw std::invalid_argument("XEN_QSA_PF_BATCH: a multiple of 64 rows");
@@ -1939,7 +1959,17 @@ void Model::kv_upload() {
 }
 
 size_t Model::kv_page_bytes(int c) const {
-  return qs_.layers.size() * qsa_page_bytes(qs_.shape_of(c)) + (mtp_ ? qsa_page_bytes(mtp_shape(qs_, opt_.mtp_kv, c)) : 0);
+  // LastKV consumers keep only their compressed keys per page (their K / V live in the fixed ring: lastkv_ring_bytes)
+  const size_t consumers = qs_.lastkv ? static_cast<size_t>(cfg_.lastkv.live(cfg_.layers)) : 0, kc = k::qsa_page_kc_elems() * 2;
+  return (qs_.layers.size() - consumers) * qsa_page_bytes(qs_.shape_of(c)) + consumers * kc +
+         (mtp_ ? qsa_page_bytes(mtp_shape(qs_, opt_.mtp_kv, c)) : 0);
+}
+
+// LastKV: the consumers' K / V rings (every slot's ring pages x the consumers), fixed at load (qsa_lastkv_ring_table).
+size_t Model::lastkv_ring_bytes(int c) const {
+  if (!qs_.lastkv) return 0;
+  const size_t per_page = qsa_page_bytes(qs_.shape_of(c)) - k::qsa_page_kc_elems() * 2;
+  return static_cast<size_t>(cfg_.lastkv.live(cfg_.layers)) * static_cast<size_t>(opt_.slots) * k::qsa_lastkv_ring_pages(cfg_.lastkv.chunk, cfg_.lastkv.sink) * per_page;
 }
 
 // The auto pool's rule: at least the pool asked for (kv_pool_tokens); with kv_pool_fill, the pages the tighter card holds
@@ -1951,7 +1981,8 @@ int Model::kv_pool_pages_for(const std::vector<double> &vram_free, double expert
   const int64_t all = static_cast<int64_t>(opt_.slots) * (cap_ / k::kQsaPage);
   int64_t fit = all;
   for (int c = 0; c < nc_; ++c) {
-    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib + pool_fill_keep_gib(cap_)) * kGiB - expert_bytes;
+    const double left = vram_free[static_cast<size_t>(c)] - (opt_.reserve_gib + ls_.onednn_gib + pool_fill_keep_gib(cap_)) * kGiB - expert_bytes -
+                        static_cast<double>(lastkv_ring_bytes(c));
     fit = std::min<int64_t>(fit, left > 0 ? static_cast<int64_t>(left / static_cast<double>(kv_page_bytes(c))) : 0);
   }
   return static_cast<int>(std::clamp<int64_t>(fit, asked, all));
@@ -1985,13 +2016,37 @@ void Model::kv_pool_alloc(int pool_pages) {
       cc.tree_row0 = area ? static_cast<int>(PP * s.hkv() * s.page_tokens()) : -1;
     };
     Card &K = *cards_[static_cast<size_t>(c)];
-    for (int l : qs_.layers) pages(K.qc[static_cast<size_t>(l)], qs_.shape_of(c), K.mem);
+    const int32_t *ring_table = nullptr;
+    size_t ring_pages = 0;
+    if (qs_.lastkv) {  // LastKV: the consumers' K / V by a static ring table (the compressed keys stay on the pool's pages)
+      const auto t = k::qsa_lastkv_ring_table(opt_.slots, slot_pages, cfg_.lastkv.chunk, cfg_.lastkv.sink);
+      auto *d = static_cast<int32_t *>(dev(t.size() * 4, K.mem));
+      q.memcpy(d, t.data(), t.size() * 4).wait();
+      ring_table = d;
+      ring_pages = static_cast<size_t>(opt_.slots) * k::qsa_lastkv_ring_pages(cfg_.lastkv.chunk, cfg_.lastkv.sink);
+    }
+    for (int l : qs_.layers) {
+      k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
+      if (qs_.lastkv && cfg_.lastkv.consumer_index(l) >= 0) {
+        const auto s = qs_.shape_of(c);
+        cc.k = static_cast<uint8_t *>(dev(ring_pages * k::qsa_page_kv_bytes(s), K.mem));
+        cc.v = static_cast<uint8_t *>(dev(ring_pages * k::qsa_page_v_bytes(s), K.mem));
+        cc.ks = static_cast<float *>(dev(ring_pages * k::qsa_page_scale_floats(s) * 4, K.mem));
+        cc.vs = static_cast<float *>(dev(ring_pages * k::qsa_page_vscale_floats(s) * 4, K.mem));
+        cc.kc = static_cast<bf16 *>(dev(PP * k::qsa_page_kc_elems() * 2, K.mem));
+        cc.tree_row0 = -1;
+        cc.kv_pages = ring_table;
+      } else {
+        pages(cc, qs_.shape_of(c), K.mem);
+      }
+    }
+    if (qs_.lastkv) qs_.set_lastkv_donor(c, K.qc[static_cast<size_t>(qs_.lastkv_donor)]);
     if (mtp_) {
       const auto ms = mtp_shape(qs_, opt_.mtp_kv, c);
       pages(mtp_->cards[static_cast<size_t>(c)].qc, ms, mtp_->mem);
       if (c == 0) ls_.mtp_vram += PP * qsa_page_bytes(ms);
     }
-    kv_bytes_[c] = PP * kv_page_bytes(c);
+    kv_bytes_[c] = PP * kv_page_bytes(c) + lastkv_ring_bytes(c);
     q.memcpy(kv_table_[c], kvp_.table().data(), kvp_.table().size() * 4);
     q.wait();
   }

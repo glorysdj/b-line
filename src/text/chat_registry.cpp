@@ -53,8 +53,10 @@ std::string model_type_of(const std::string &dir) {
   if (!json::parse(ss.str(), v) || !v.is_object()) return {};
   const std::string *t = v.get_string("model_type");
   if (t && (*t == "qwen4_moe" || *t == "qwen4_moe_text")) return "qwen4_moe";
-  if (const json::Value *tc = v.get_object("text_config"))  // a nested text config names the family too
+  if (const json::Value *tc = v.get_object("text_config")) {  // a nested text config names the family too
     if (const std::string *n = tc->get_string("model_type"); n && (*n == "qwen4_moe" || *n == "qwen4_moe_text")) return "qwen4_moe";
+    if (tc->get("lastkv_donor_layers")) return "qwen4_moe";  // LastKV-Qwen4: Qwen4-35B-A3B exported under qwen4_exp names
+  }
   return t ? *t : std::string();
 }
 

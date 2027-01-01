@@ -1225,6 +1225,7 @@ class Model {
   // kv_pool_pages_for: the pool's size in pages (ModelOptions::kv_pool_fill grows it; vram_free = free VRAM per card,
   // empty = unknown; expert_bytes = every routed expert blob of a card). kv_pool_alloc: sized pages, table uploaded.
   size_t kv_page_bytes(int c) const;
+  size_t lastkv_ring_bytes(int c) const;
   int kv_pool_pages_for(const std::vector<double> &vram_free, double expert_bytes) const;
   void kv_pool_alloc(int pool_pages);
   // KV lending (model.cpp). lend_cand_[k] = (layer, blob index) lent in slot k of lend_ (k < lend_n_); tab_host_ /

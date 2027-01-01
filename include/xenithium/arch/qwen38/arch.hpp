@@ -96,7 +96,26 @@ struct Config {
   int64_t bos = -1;
   std::vector<int64_t> eos;
 
+  // LastKV (ZefanCai/LastKV-Qwen4-Preview; docs/lastkv-qwen4.md): one donor QSA layer keeps the whole K / V; the other
+  // QSA layers (consumers) keep their own K / V only for their window (the last `chunk` positions) and the first `sink`
+  // positions, and read the donor's K / V elsewhere through the adapters blend_params.* (lastkv_alphas.safetensors, the
+  // consumers' index = their position in `consumers`). Parsed from text_config's lastkv_* keys; only the exported
+  // configuration is accepted: prev_chunk_mode sliding_1c, one donor, cross-head dual donor + dynamic adapters, own indexer.
+  struct LastKv {
+    bool present = false;
+    int donor = -1;
+    std::vector<int> consumers;  // ascending
+    int chunk = 0;               // lastkv_chunk_size: a consumer's own window, positions j > p - chunk
+    int sink = 0;                // lastkv_sink_tokens: positions j < sink always read the consumer's own K / V
+    int dyn_rank = 0;            // lastkv_dyn_rank
+    int live(int layers) const;  // consumers below `layers` (a truncated view drops the rest)
+    int consumer_index(int layer) const;  // the adapter index of a consumer layer, -1 for any other layer
+  } lastkv;
+
   int full_layers() const;
+  // LastKV in effect: the checkpoint has it and XEN_LASTKV is not 0 (XEN_LASTKV=0 runs a LastKV checkpoint as a plain
+  // Qwen4: every QSA layer keeps its whole K / V and the adapters are not read).
+  bool lastkv_on() const;
   int ple_heads() const { return (ngram - 1) * heads_per_ngram; }
   int ple_head_dim() const { return ple_heads() > 0 ? ple_dim / ple_heads() : 0; }
   int lin_qkv() const { return 2 * lin_k_heads * lin_k_dim + lin_v_heads * lin_v_dim; }
