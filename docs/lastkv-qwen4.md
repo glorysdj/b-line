@@ -56,8 +56,11 @@ The donor attention reads each selected token's donor K / V once for all 16 q he
 (`lkv_donor`); prefill batches on integer XMX (`lkv_donor_i`, the form of `qsa_pf2`: q_hi as a 24-bit code of three int8
 digits against the int8 K codes, exact in int32, one work-group of 32 items per 512 tokens with no reduction across
 items). The adapters' products of a prefill batch run on XMX (`lkv_mm_x`, 2D block loads). Each of these has an
-environment switch for A/B, on by default: `XEN_LKV_DONI`, `XEN_LKV_DON16`, `XEN_LKV_MM_XMX`, `XEN_LKV_REST_FOLD`
-(`=0` restores the first version's kernel; `XEN_LKV_DON16` is bit-identical).
+environment switch for A/B, on by default: `XEN_LKV_DONI`, `XEN_LKV_MM_XMX`, `XEN_LKV_REST_FOLD` (`=0` restores the
+first version's kernel). `XEN_LKV_DON16` (bit-identical either way) picks the donor attention's work-groups: both kv
+groups in one (`=1`, the default for prefill batches) or one per kv group (`=0`, the default for decode steps, whose grid
+is small). Decode steps of 2 .. 4 rows multiply the adapters for every row in one work-group (`XEN_LKV_MM_DEC=0`: a
+work-group per row; the same bits).
 
 The positions below 3072 have no donor-zone key; there the consumer's output is bit-identical to `XEN_LASTKV=0`.
 
@@ -129,6 +132,20 @@ Decode is the same with either kernel set (134 tok/s single stream, 126 / 123 to
 rows (a consumer reads the donor's K / V of earlier pieces only), the base's default is 4096 (`XEN_LASTKV=0` at 2048 rows:
 8,004 instead of 8,307 tok/s at 128K).
 
+Decode steps after the 1 Jan 2027 decode changes (the fold's loops unrolled, the donor attention a work-group per kv
+group in decode steps; the same bits: 10K ppl 5.1334, KL vs the CPU oracle 0.030978, unchanged):
+
+| | `XEN_LASTKV=0` | LastKV before | LastKV now |
+|---|---|---|---|
+| `xenithium-probe` 1-row graph step at 10K | 7.14 ms | 7.80 ms | 7.72 ms |
+| server decode at 32K deep (`deep-decode`) | 137 tok/s (7.27 ms) | 126 tok/s (7.95 ms) | 127 tok/s (7.90 ms) |
+| server decode at 109K deep | 135 tok/s (7.43 ms) | 123 tok/s (8.14 ms) | 124 tok/s (8.09 ms) |
+
+Tried and dropped (slower): one wide launch for the adapters' products of a step (7.79 / 8.00 ms), and the adapters and
+the donor attention on a second queue beside the base attention inside the step graph (8.27 ms: the graph with two
+branches costs more than the overlap saves). What remains is chains of small dependent launches per consumer layer
+(the adapters' products ~40 us, the donor attention ~12 us, the fold ~7 us a step).
+
 LastKV adds work (q_hi and the output adapters, 512-dim keys and values in the donor zone, whose share of the
 selection grows with the context: ~1/3 at 10K, most of it at 128K); it saves KV memory, not time per request. At 16
 slots x 256K the base fits 4 whole-context requests at once, LastKV all 16 with VRAM to spare (~7M tokens would fit).
@@ -141,5 +158,6 @@ Prefix cache (`xenithium-bench run --scenario turns,deep-decode`, 1 Jan 2027, pr
 | the same 31K / 105K document again (cache hit), TTFT | 38.7 / 52.4 ms | 42.7 / 58.0 ms |
 | snapshots in the store | 129 of 63.4 MiB | 82 of 99.3 MiB |
 
-Planned: the decode (fewer, fused launches per consumer) and the rest of the prefill gap (the donor's P V on int4 V
+Planned: the decode (the donor attention split across more work-groups, the adapters' products nearer the read
+bandwidth) and the rest of the prefill gap (the donor's P V on int4 V
 codes, fewer small launches).

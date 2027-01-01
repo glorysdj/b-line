@@ -268,8 +268,19 @@ inline bool lkv_mm_xmx() {
 }
 // decode steps (fewer than 8 rows): a row per work-group, 16 k slices (the weights' loads spread); row batches on XMX
 // (lkv_mm_x; XEN_LKV_MM_XMX=0: 8 rows, 4 slices in SIMT)
+// XEN_LKV_MM_DEC=0: decode steps of 2 .. 4 rows a work-group per row (each row reads the weights again) (A/B)
+inline bool lkv_mm_dec() {
+  static const bool on = [] {
+    const char *e = std::getenv("XEN_LKV_MM_DEC");
+    return !e || std::string(e) != "0";
+  }();
+  return on;
+}
 template <bool PAIR>
 sycl::event lkv_mm(sycl::queue &q, sycl::event dep, int rows, int n, float *ws, MmOp a, MmOp b, int yoff) {
+  // decode steps of 2 .. 4 rows: every row in one work-group, the weights read once (the same sums per row: each row's
+  // k slices in the same order; 5 .. 7 rows: the SLM of 8 rows x 16 slices would not fit)
+  if (rows > 1 && rows <= 4 && lkv_mm_dec()) return lkv_mm_k<PAIR, 4, 16>(q, dep, rows, n, ws, a, b, yoff);
   if (rows < 8) return lkv_mm_k<PAIR, 1, 16>(q, dep, rows, n, ws, a, b, yoff);
   if (lkv_mm_xmx()) return lkv_mm_x<PAIR>(q, dep, rows, n, ws, a, b, yoff);
   return lkv_mm_k<PAIR, 8, 4>(q, dep, rows, n, ws, a, b, yoff);
@@ -787,19 +798,22 @@ inline bool lkv_rest_fold() {
   }();
   return on;
 }
-// XEN_LKV_DON16=0: a work-group per kv group (A/B)
-inline bool lkv_don16() {
-  static const bool on = [] {
+// XEN_LKV_DON16: 1 = both kv groups in a work-group (NO = 2), 0 = a work-group per kv group (NO = 1); default: NO = 2 for
+// prefill batches (kQsaPfTiles tiles a work-group), NO = 1 for decode steps (a tile a work-group: twice the work-groups of a
+// small grid, 7.72 vs 7.76 ms a 1-row step at 10K). The same bits.
+inline int lkv_don16() {
+  static const int v = [] {
     const char *e = std::getenv("XEN_LKV_DON16");
-    return !e || std::string(e) != "0";
+    return !e ? -1 : std::string(e) != "0" ? 1 : 0;
   }();
-  return on;
+  return v;
 }
 template <QsaKv KV, int TPW>
 sycl::event lkv_donor_t(sycl::queue &q, const std::vector<sycl::event> &dep, int rows, const QsaLastKv &lk, const int32_t *rec, int stride, int seg_rows,
                         const bf16 *qhi, const int32_t *don, const int32_t *don_n, float *part) {
-  return lkv_don16() ? lkv_donor<KV, TPW, 2>(q, dep, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part)
-                     : lkv_donor<KV, TPW, 1>(q, dep, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part);
+  const int m = lkv_don16();
+  return (m < 0 ? TPW != 1 : m == 1) ? lkv_donor<KV, TPW, 2>(q, dep, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part)
+                                     : lkv_donor<KV, TPW, 1>(q, dep, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part);
 }
 }  // namespace
 
@@ -1094,17 +1108,22 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
       const float *pb = part + ((static_cast<size_t>(r) * kKv + o) * kT) * kG * kPS + static_cast<size_t>(hh) * kPS;
       const size_t ts = static_cast<size_t>(kG) * kPS;
       float M = -INFINITY;
+#pragma unroll 8
       for (int t = 0; t < nb; ++t) M = sycl::fmax(M, bb[t * bts + kD]);
+#pragma unroll 8
       for (int t = 0; t < nr; ++t) M = sycl::fmax(M, pb[t * ts]);
+#pragma unroll 8
       for (int t = 1; t <= nd; ++t) M = sycl::fmax(M, pb[t * ts]);
 #pragma unroll
       for (int t = 0; t < kQsaCompress; ++t) M = sycl::fmax(M, rs[t]);
       float L = 0.f, Oo = 0.f, O0 = 0.f, O1 = 0.f;
+#pragma unroll 8
       for (int t = 0; t < nb; ++t) {
         const float e = sycl::exp(bb[t * bts + kD] - M);
         L += bb[t * bts + kD + 1] * e;
         Oo += bb[t * bts + d] * e;
       }
+#pragma unroll 8
       for (int t = 0; t < nr; ++t) {
         const float e = sycl::exp(pb[t * ts] - M);
         L += pb[t * ts + 1] * e;
@@ -1112,6 +1131,7 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
         O0 += pb[t * ts + 16 + kD + d] * e;
         O1 += pb[t * ts + 16 + 2 * kD + d] * e;
       }
+#pragma unroll 8
       for (int t = 1; t <= nd; ++t) {  // the donor attention's tile groups (o donor only)
         const float e = sycl::exp(pb[t * ts] - M);
         L += pb[t * ts + 1] * e;
