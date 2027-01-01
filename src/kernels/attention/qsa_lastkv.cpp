@@ -114,9 +114,9 @@ constexpr int kImgRow = kImgCodes + kHq * 4;
 
 size_t qsa_lastkv_q_elems(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hq() * kOd; }
 size_t qsa_lastkv_part_floats(const QsaShape &s, int rows) {
-  return static_cast<size_t>(rows) * s.hkv() * kT * kG * kPS + static_cast<size_t>(rows) * s.hq() * kWs +
+  return static_cast<size_t>(rows) * s.hkv() * (kT + 1) * kG * kPS + static_cast<size_t>(rows) * s.hq() * kWs +
          static_cast<size_t>(rows) * (3 * kQsaTopBlocks + 3) +  // + the split selection (int32)
-         static_cast<size_t>(rows) * (kImgRow / 4) + 16;        // + q_hi's code image (lkv_donor_i), 64-byte aligned
+         static_cast<size_t>(rows) * (kImgRow / 4) + 32;        // + q_hi's code image (lkv_donor_i) and the partials, 64-byte aligned
 }
 
 void qsa_lastkv_prepare(sycl::queue &q, QsaLastKv &lk, const std::function<void *(size_t)> &alloc) {
@@ -309,10 +309,12 @@ struct LkvBufs {
   int32_t *own, *own_n, *rest, *rest_n, *don, *don_n;
   uint8_t *img;  // [rows][kImgRow]
 };
+// the partials' slots per (row, kv group): the rest's tiles (slot 0), then the donor attention's tile groups (1 .. kT / tpw,
+// the last at slot kT / tpw); last in the scratch, so the other pieces' places do not depend on the tiling
+inline int lkv_ns(int tpw) { return (kT + tpw - 1) / tpw + 1; }
 inline LkvBufs lkv_bufs(const QsaScratch &sc, int rows) {
   LkvBufs b;
-  b.part = sc.lkv_part;
-  b.ws = b.part + static_cast<size_t>(rows) * kKv * kT * kG * kPS;
+  b.ws = sc.lkv_part;
   b.own = reinterpret_cast<int32_t *>(b.ws + static_cast<size_t>(rows) * kHq * kWs);
   b.own_n = b.own + static_cast<size_t>(rows) * kQsaTopBlocks;
   b.rest = b.own_n + rows;
@@ -321,6 +323,8 @@ inline LkvBufs lkv_bufs(const QsaScratch &sc, int rows) {
   b.don_n = b.don + static_cast<size_t>(rows) * kQsaTopBlocks;
   const uintptr_t ia = reinterpret_cast<uintptr_t>(b.don_n + rows);
   b.img = reinterpret_cast<uint8_t *>((ia + 63) & ~static_cast<uintptr_t>(63));
+  const uintptr_t pa = reinterpret_cast<uintptr_t>(b.img + static_cast<size_t>(rows) * kImgRow);
+  b.part = reinterpret_cast<float *>((pa + 63) & ~static_cast<uintptr_t>(63));
   return b;
 }
 void lkv_check(const QsaShape &s, const QsaCache &c, const QsaScratch &sc, const QsaLastKv &lk) {
@@ -356,7 +360,7 @@ sycl::event lkv_donor(sycl::queue &q, const std::vector<sycl::event> &dep, int r
   constexpr int kScOff = kSpOff + kI * kH * 16, kPvOff = kScOff + kH * kTile, kAlOff = kPvOff + kH * kTile;
   static_assert(kH <= 16 && NO * 16 <= kI, "the alpha slots and the score reduction's items");
   constexpr int kSlm = (kAlOff + 16) * 4;
-  constexpr int kTG = (kT + TPW - 1) / TPW;
+  constexpr int kTG = (kT + TPW - 1) / TPW, kNs = kTG + 1;  // lkv_ns(TPW)
   const uint8_t *kp = lk.donor.k, *vp = lk.donor.v;
   const float *ksp = lk.donor.ks, *vsp = lk.donor.vs;
   const int32_t *pages0 = lk.donor.pages;
@@ -556,7 +560,7 @@ sycl::event lkv_donor(sycl::queue &q, const std::vector<sycl::event> &dep, int r
               }
             }
           }
-          auto pbo = [&](int oo) SYCL_ESIMD_FUNCTION { return part + ((static_cast<size_t>(r) * kKv + o0 + oo) * kT + 1 + tg) * kG * kPS; };
+          auto pbo = [&](int oo) SYCL_ESIMD_FUNCTION { return part + ((static_cast<size_t>(r) * kKv + o0 + oo) * kNs + 1 + tg) * kG * kPS; };
           if (i < kH) {
             esimd::simd<float, 2> ml;
             ml[0] = Mrun;
@@ -580,7 +584,7 @@ sycl::event lkv_donor(sycl::queue &q, const std::vector<sycl::event> &dep, int r
 //  C. item i: o donor dims [16 (i % 16), +16) of donor head i / 16, 16 heads, P V on bf16 DPAS as lkv_donor.
 // States as lkv_donor's. The q code moves q's value by at most amax 2^-24 (exact for every element >= amax 2^-15). ----
 class LkvQCodeK;
-template <QsaKv KV>
+template <QsaKv KV, int G>
 class LkvDonIK;
 
 sycl::event lkv_qcode(sycl::queue &q, const std::vector<sycl::event> &dep, int rows, const bf16 *qhi, uint8_t *img) {
@@ -616,20 +620,24 @@ sycl::event lkv_qcode(sycl::queue &q, const std::vector<sycl::event> &dep, int r
   });
 }
 
-template <QsaKv KV>
+// G: 512-token chunks a work-group, in order, softmax online across them (o rescaled by exp(m_old - m_new) before a chunk's
+// P V; G = 1, the default: one chunk, a partials' slot per 512 tokens, the fold's LSE across them). The fold reads G times
+// fewer partials (it is bound by reading them).
+template <QsaKv KV, int G>
 sycl::event lkv_donor_i(sycl::queue &q, const std::vector<sycl::event> &dep, int rows, const QsaLastKv &lk, const int32_t *rec, int stride,
                         int seg_rows, const uint8_t *img, const int32_t *don, const int32_t *don_n, float *part) {
   static_assert(KV != QsaKv::bf16, "integer K codes");
   constexpr bool V4 = KV == QsaKv::i8v4;
   constexpr int kI = 32, kWG = kQsaPfTiles * kTile;  // items, tokens per work-group (512)
-  constexpr int kTG = (kT + kQsaPfTiles - 1) / kQsaPfTiles;
-  constexpr int kSlOff = 0, kScOff = kSlOff + kWG * 4, kSlm = kScOff + kHq * kWG * 4;  // bytes: slots [512], scores / P [16][512]
+  constexpr int kTG = (kT + kQsaPfTiles * G - 1) / (kQsaPfTiles * G), kNs = kTG + 1;  // lkv_ns(kQsaPfTiles G)
+  // bytes: slots [512], scores / P [16][512], the chunk's rescale per head [16]
+  constexpr int kSlOff = 0, kScOff = kSlOff + kWG * 4, kAlB = kScOff + kHq * kWG * 4, kSlm = kAlB + kHq * 4;
   const uint32_t *kp = reinterpret_cast<const uint32_t *>(lk.donor.k);
   const uint8_t *vp = lk.donor.v;
   const float *ksp = lk.donor.ks, *vsp = lk.donor.vs;
   const int32_t *pages0 = lk.donor.pages;
   const int slot_pages = lk.donor.slot_pages;
-  return q.parallel_for<LkvDonIK<KV>>(
+  return q.parallel_for<LkvDonIK<KV, G>>(
       sycl::nd_range<2>({static_cast<size_t>(rows), static_cast<size_t>(kTG) * kI}, {1, kI}), dep, [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         esimd::slm_init<kSlm>();
         const int r = static_cast<int>(it.get_group(0)), tg = static_cast<int>(it.get_group(1));
@@ -637,13 +645,19 @@ sycl::event lkv_donor_i(sycl::queue &q, const std::vector<sycl::event> &dep, int
         const SegRow srw = seg_row(rec, stride, seg_rows, r);
         const int p = srw.pos, nblk = (p + 1) / kQsaCompress;
         const int ntok = nblk <= kQsaTopBlocks ? 0 : don_n[r] * kQsaCompress;
-        const int t_lo = tg * kWG;
-        if (t_lo >= ntok) return;
-        const int t_hi = ntok < t_lo + kWG ? ntok : t_lo + kWG;
+        if (tg * kWG * G >= ntok) return;
         const int32_t *pages = pages0 + static_cast<size_t>(srw.slot) * slot_pages;
         const uint8_t *row = img + static_cast<size_t>(r) * kImgRow;
         auto so = [](int f) SYCL_ESIMD_FUNCTION { return static_cast<uint32_t>(f * 4); };
         const esimd::simd<int32_t, 16> lane(0, 1);
+        esimd::simd<float, 128 * kKv> o(0.f);  // [head 16][16 dims]
+        float m_run = -INFINITY, l_run = 0.f;  // head i's (i < 16)
+#pragma unroll 1
+        for (int cg = 0; cg < G; ++cg) {
+        const int t_lo = (tg * G + cg) * kWG;
+        if (t_lo >= ntok) break;
+        const int t_hi = ntok < t_lo + kWG ? ntok : t_lo + kWG;
+        if (cg > 0) esimd::barrier();  // the previous chunk's P V read the slots / P
         // this item's 16 tokens: slots (kv head 0's row; head 1 = + 64); past t_hi: the last token
         const int my0 = t_lo + 16 * i;
         esimd::simd<int32_t, 16> lt = lane + my0;
@@ -704,21 +718,30 @@ sycl::event lkv_donor_i(sycl::queue &q, const std::vector<sycl::event> &dep, int
             const float m = esimd::hmax<float>(sv);
             mx = mx > m ? mx : m;
           }
+          const float mn = m_run > mx ? m_run : mx;  // (mx finite: the chunk has a token)
           float l = 0.f;
           for (int c = 0; c < kWG; c += 128) {
             esimd::simd<float, 128> pe(0.f);
-            if (c < n) pe = esimd::exp(esimd::slm_block_load<float, 128>(so(kScOff / 4 + i * kWG + c)) - mx);  // (dead: exp(-inf) = 0)
+            if (c < n) pe = esimd::exp(esimd::slm_block_load<float, 128>(so(kScOff / 4 + i * kWG + c)) - mn);  // (dead: exp(-inf) = 0)
             l += esimd::reduce<float>(pe, std::plus<>());
             esimd::slm_block_store<float, 128>(so(kScOff / 4 + i * kWG + c), pe);
           }
-          esimd::simd<float, 2> ml;
-          ml[0] = mx;
-          ml[1] = l;
-          esimd::block_store<float, 2>(part + ((static_cast<size_t>(r) * kKv + i / kG) * kT + 1 + tg) * kG * kPS + (i % kG) * kPS, ml);
+          if (cg > 0) {
+            const float al = esimd::exp(esimd::simd<float, 1>(m_run - mn))[0];
+            l_run = l_run * al + l;
+            esimd::slm_scalar_store<float>(static_cast<uint32_t>(kAlB + i * 4), al);
+          } else {
+            l_run = l;
+          }
+          m_run = mn;
         }
         esimd::barrier();
-        // ---- C: P V, this item's 16 dims of o donor, 16 heads ----
-        esimd::simd<float, 128 * kKv> o(0.f);  // [head 16][16 dims]
+        // ---- C: P V, this item's 16 dims of o donor, 16 heads (after the earlier chunks' o rescaled) ----
+        if (cg > 0) {
+          const esimd::simd<float, kHq> al = esimd::slm_block_load<float, kHq>(static_cast<uint32_t>(kAlB));
+#pragma unroll
+          for (int hd = 0; hd < kHq; ++hd) o.template select<16, 1>(hd * 16) *= al[hd];
+        }
 #pragma unroll 1
         for (int sub = 0; sub < kWG / 16; ++sub) {
           if (t_lo + sub * 16 >= t_hi) break;
@@ -776,11 +799,29 @@ sycl::event lkv_donor_i(sycl::queue &q, const std::vector<sycl::event> &dep, int
             o.template select<128, 1>(oo * 128) = c;
           }
         }
+        }  // the chunks
+        if (i < kHq) {
+          esimd::simd<float, 2> ml;
+          ml[0] = m_run;
+          ml[1] = l_run;
+          esimd::block_store<float, 2>(part + ((static_cast<size_t>(r) * kKv + i / kG) * kNs + 1 + tg) * kG * kPS + (i % kG) * kPS, ml);
+        }
 #pragma unroll
         for (int hd = 0; hd < kHq; ++hd)
-          esimd::block_store<float, 16>(part + ((static_cast<size_t>(r) * kKv + hd / kG) * kT + 1 + tg) * kG * kPS + (hd % kG) * kPS + 16 + kD + half * kD + d16 * 16,
+          esimd::block_store<float, 16>(part + ((static_cast<size_t>(r) * kKv + hd / kG) * kNs + 1 + tg) * kG * kPS + (hd % kG) * kPS + 16 + kD + half * kD + d16 * 16,
                                         o.template select<16, 1>(hd * 16));
       });
+}
+// XEN_LKV_DONI_G: 512-token chunks a donor work-group in prefill batches: 1 (the default), 2 or 4. 4: the fold reads a
+// quarter of the partials (LkvFoldK 140 -> 96 us a 256-row batch, cold TTFT -1.2 % on a B70), but the softmax across a
+// work-group's chunks is online, so the bits differ at rounding level (10K prefill ppl 5.1223 -> 5.1178); opt-in.
+inline int lkv_doni_g() {
+  static const int g = [] {
+    const char *e = std::getenv("XEN_LKV_DONI_G");
+    const int v = e ? std::atoi(e) : 1;
+    return v == 2 || v == 4 ? v : 1;
+  }();
+  return g;
 }
 // XEN_LKV_DONI=0: the bf16 donor kernel (lkv_donor) for prefill batches too (A/B)
 inline bool lkv_doni() {
@@ -914,6 +955,10 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
   const float *bpart = sc.part;
   const int32_t *rest = B.rest, *rest_n = B.rest_n, *own_n = B.own_n, *don = B.don, *don_n = B.don_n;
   const int bslots = qsa_part_slots(base_tpw);
+  // the donor attention's tokens a partials' slot: base_tpw tiles, times G chunks on integer XMX (prefill batches)
+  const int dg = base_tpw == kQsaPfTiles && s.kv != QsaKv::bf16 && lkv_doni() ? lkv_doni_g() : 1;
+  const int dtpw = base_tpw * dg;
+  const int ns = lkv_ns(dtpw);  // the partials' slots a (row, kv group)
 
   // ---- the rest's tiles: a work-group of 64 (a token each) per (row, kv group, tile of the rest blocks' tokens): both zones'
   // scores of the group's 8 heads (a straddling block's own tokens score q . k own), the tile's max / sum and o own | o donor ----
@@ -982,7 +1027,7 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
           }
         }
         sycl::group_barrier(grp);
-        float *pb = part + ((static_cast<size_t>(r) * kKv + o) * kT + t) * kG * kPS;
+        float *pb = part + ((static_cast<size_t>(r) * kKv + o) * ns + t) * kG * kPS;
         #pragma unroll
         for (int hh = 0; hh < kG; ++hh) {
           const float sv = live ? ss[hh * kTile + i] * (1.f / 16.f) : -INFINITY;
@@ -1043,8 +1088,12 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
     const std::vector<sycl::event> e_t = rfold ? std::vector<sycl::event>{} : std::vector<sycl::event>{e1};
     if (base_tpw == kQsaPfTiles && s.kv != QsaKv::bf16 && lkv_doni()) {
       const sycl::event e_c = lkv_qcode(q, e_t, rows, qhi, B.img);
-      if (s.kv == QsaKv::i8v4) e1 = lkv_donor_i<QsaKv::i8v4>(q, {e_c}, rows, lk, rec, stride, seg_rows, B.img, don, don_n, part);
-      else e1 = lkv_donor_i<QsaKv::i8>(q, {e_c}, rows, lk, rec, stride, seg_rows, B.img, don, don_n, part);
+      auto go = [&](auto gtag) {
+        constexpr int G = decltype(gtag)::value;
+        return s.kv == QsaKv::i8v4 ? lkv_donor_i<QsaKv::i8v4, G>(q, {e_c}, rows, lk, rec, stride, seg_rows, B.img, don, don_n, part)
+                                   : lkv_donor_i<QsaKv::i8, G>(q, {e_c}, rows, lk, rec, stride, seg_rows, B.img, don, don_n, part);
+      };
+      e1 = dg == 4 ? go(std::integral_constant<int, 4>{}) : dg == 2 ? go(std::integral_constant<int, 2>{}) : go(std::integral_constant<int, 1>{});
     } else if (base_tpw == kQsaPfTiles) {
       if (s.kv == QsaKv::i8v4) e1 = lkv_donor_t<QsaKv::i8v4, kQsaPfTiles>(q, e_t, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part);
       else if (s.kv == QsaKv::i8) e1 = lkv_donor_t<QsaKv::i8, kQsaPfTiles>(q, e_t, rows, lk, rec, stride, seg_rows, qhi, don, don_n, part);
@@ -1102,10 +1151,10 @@ sycl::event qsa_lastkv_end(sycl::queue &q, const QsaShape &s, int rows, int ldy,
           }
         }
       }
-      const int nd = every ? 0 : ((don_n[r] * kQsaCompress + kTile - 1) / kTile + base_tpw - 1) / base_tpw;  // slots 1 ..
+      const int nd = every ? 0 : ((don_n[r] * kQsaCompress + kTile - 1) / kTile + dtpw - 1) / dtpw;  // slots 1 ..
       const float *bb = bpart + (static_cast<size_t>(r * kKv + o) * bslots * kG + hh) * (kD + 16);
       const size_t bts = static_cast<size_t>(kG) * (kD + 16);
-      const float *pb = part + ((static_cast<size_t>(r) * kKv + o) * kT) * kG * kPS + static_cast<size_t>(hh) * kPS;
+      const float *pb = part + ((static_cast<size_t>(r) * kKv + o) * ns) * kG * kPS + static_cast<size_t>(hh) * kPS;
       const size_t ts = static_cast<size_t>(kG) * kPS;
       float M = -INFINITY;
 #pragma unroll 8

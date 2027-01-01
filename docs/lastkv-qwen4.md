@@ -40,6 +40,14 @@ The consumers' K / V live in a ring per slot: the 16 sink pages plus 65 pages fo
 per slot, allocated at load (`qsa_lastkv_ring_table`, `QsaCache::kv_pages`). Measured on one B70 (4 slots x 262,144
 tokens, int8-v4): the KV pool for 1,048,576 tokens is 1.55 GiB instead of 8.52 GiB.
 
+KV of one request (int8-v4; LastKV = 1,448 B a token + the slot's 36 MiB ring):
+
+| context | base Qwen4 | LastKV | saved |
+|---|---|---|---|
+| 32,768 tokens | 272 MiB | 81 MiB | 70 % |
+| 131,072 tokens | 1,090 MiB | 217 MiB | 80 % |
+| 262,144 tokens | 2,180 MiB | 398 MiB | 82 % |
+
 ## Kernels
 
 `qsa_lastkv_attention` (kernels/attention/qsa.hpp) runs after the consumer's prep / score / select, for decode steps
@@ -60,7 +68,12 @@ environment switch for A/B, on by default: `XEN_LKV_DONI`, `XEN_LKV_MM_XMX`, `XE
 first version's kernel). `XEN_LKV_DON16` (bit-identical either way) picks the donor attention's work-groups: both kv
 groups in one (`=1`, the default for prefill batches) or one per kv group (`=0`, the default for decode steps, whose grid
 is small). Decode steps of 2 .. 4 rows multiply the adapters for every row in one work-group (`XEN_LKV_MM_DEC=0`: a
-work-group per row; the same bits).
+work-group per row; the same bits). The consumers' partials (the donor attention's tile-group states, read by the fold) take
+`kT / tpw + 1` slots a row and kv group: 33 in decode steps, 5 in prefill batches. `XEN_LKV_DONI_G=2|4` (opt-in) lets a
+donor work-group of a prefill batch walk 2 or 4 of its 512-token chunks with the softmax online across them: the fold
+reads a quarter of the partials (it is bound by reading them; 140 -> 96 us a 256-row batch, cold TTFT -1.2 %), but the bits
+differ at rounding level (10K prefill ppl 5.1223 -> 5.1178, KL vs the CPU oracle 0.030326 -> 0.030738), so the default
+stays 1.
 
 The positions below 3072 have no donor-zone key; there the consumer's output is bit-identical to `XEN_LASTKV=0`.
 
