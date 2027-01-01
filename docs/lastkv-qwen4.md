@@ -1,4 +1,4 @@
-# LastKV-Qwen4 on one Arc Pro B70 (preview)
+# LastKV-Qwen4 on one Arc Pro B70
 
 [LastKV-Qwen4-Preview](https://huggingface.co/ZefanCai/LastKV-Qwen4-Preview) ([code](https://github.com/Zefan-Cai/LastKV))
 is Qwen4-35B-A3B retrofitted so that 9 of its 10 QSA layers keep only a short window of their own K / V and read the
@@ -176,6 +176,12 @@ Prefix cache (`xenithium-bench run --scenario turns,deep-decode`, 1 Jan 2027, pr
 | the same 31K / 105K document again (cache hit), TTFT | 38.7 / 52.4 ms | 42.7 / 58.0 ms |
 | snapshots in the store | 129 of 63.4 MiB | 82 of 99.3 MiB |
 
-Planned: the decode (the donor attention split across more work-groups, the adapters' products nearer the read
-bandwidth) and the rest of the prefill gap (the donor's P V on int4 V
-codes, fewer small launches).
+Remaining work:
+
+- **Decode** (-7.5 % at 10K, -8 % at 109K deep): chains of small dependent launches per consumer layer. The
+  bit-identical changes left are worth ~0.2-0.3 % each; closing most of the gap needs one fused consumer kernel per
+  step (a larger rewrite).
+- **Prefill** (15-16 %): at 32K, per prefill, the donor attention ~325 ms, the fold ~145 ms (bound by reading the
+  partials), the adapters' products ~155 ms, the q_hi / gate / code kernels ~120 ms; ~4 points are the 2048-row
+  pieces.
+- KV lending and the Tier-2 spill for the ring; later, more than one card, and drafters.
