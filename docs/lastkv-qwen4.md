@@ -45,12 +45,19 @@ tokens, int8-v4): the KV pool for 1,048,576 tokens is 1.55 GiB instead of 8.52 G
 `qsa_lastkv_attention` (kernels/attention/qsa.hpp) runs after the consumer's prep / score / select, for decode steps
 and prefill batches alike:
 
-1. `qsa_lastkv_begin`: q_hi (rope part, Mk, dynamic q; the adapters as bf16 copies made once by
-   `qsa_lastkv_prepare`) and the selection split into blocks wholly in the own zone, the block straddling the window's
-   edge, and blocks wholly in the donor zone.
-2. the base QSA attention (`attn_kv`, ESIMD / XMX, unchanged) over the own blocks, K / V through the ring table;
-3. `qsa_lastkv_end`: the donor blocks on XMX (`lkv_donor`, b-line's attention reshaped for 512-dim keys and values),
-   the straddling block in SIMT, the LSE fold of the three partial sets, Mv and the dynamic output adapter, the gate.
+1. `qsa_lastkv_begin`: the selection split into blocks wholly in the own zone, the block straddling the window's edge
+   (at most one) and blocks wholly in the donor zone; q_hi (rope part, Mk, dynamic q; the adapters as bf16 copies made
+   once by `qsa_lastkv_prepare`).
+2. the base QSA attention (`attn_kv`, unchanged) over the own blocks, K / V through the ring table;
+3. `qsa_lastkv_end`: the donor blocks, the fold (the partials' LSE fold, with the straddling block's tokens scored in
+   place), Mv and the dynamic output adapter, the combine and the gate.
+
+The donor attention reads each selected token's donor K / V once for all 16 q heads. Decode steps run it on bf16 XMX
+(`lkv_donor`); prefill batches on integer XMX (`lkv_donor_i`, the form of `qsa_pf2`: q_hi as a 24-bit code of three int8
+digits against the int8 K codes, exact in int32, one work-group of 32 items per 512 tokens with no reduction across
+items). The adapters' products of a prefill batch run on XMX (`lkv_mm_x`, 2D block loads). Each of these has an
+environment switch for A/B, on by default: `XEN_LKV_DONI`, `XEN_LKV_DON16`, `XEN_LKV_MM_XMX`, `XEN_LKV_REST_FOLD`
+(`=0` restores the first version's kernel; `XEN_LKV_DON16` is bit-identical).
 
 The positions below 3072 have no donor-zone key; there the consumer's output is bit-identical to `XEN_LASTKV=0`.
 
@@ -85,22 +92,40 @@ On a 32-layer view of the bake (7 consumers) over 4,096 and 10,240 tokens, the e
 reference with LastKV on as closely as the two do with LastKV off (KL 0.025 / 0.030 against 0.025 / 0.029, int4
 weights vs bf16), including after the ring wrapped (top-1 agreement 69.9 % on vs on, 70.5 % off vs off, 56.2 % crossed).
 
-## Measured on one B70 (the whole bake, int8-v4 KV, no drafter, `xenithium-bench run --suite standard`)
+On the whole model (40 layers, int4 bake vs the bf16 reference, 10,240 tokens): KL 0.030 with LastKV on and 0.030 with
+it off, top-1 agreement 91.3 % / 91.1 %; LastKV's own cost in ppl is the same in both (reference +2.4 %, engine +2.3 %
+over `XEN_LASTKV=0`), so it is the method's, not the port's. The prefill -> decode handoff (second-half ppl after a
+prefill vs after steps) is within 0.1 % at 4K to 48K tokens.
+
+## Measured on one B70 (the whole bake, int8-v4 KV, no drafter)
+
+`xenithium-bench run --suite standard` (31 Dec 2026, the first version of the kernels):
 
 | | `XEN_LASTKV=0` (same bake, base attention) | LastKV |
 |---|---|---|
 | single-stream decode | 145 tok/s | 135 tok/s (-7 %) |
 | total decode at 1 / 4 / 16 streams | 143 / 374 / 366 tok/s | 134 / 342 / 335 tok/s |
-| prefill at 2K / 32K / 128K tokens | 8,831 / 9,467 / 9,130 tok/s | 7,060 / 5,493 / 5,114 tok/s (80 / 58 / 56 %) |
 | decode at 32K / 105K tokens deep | 138 / 135 tok/s | 127 / 124 tok/s |
 | agent turns 2+, TTFT | 174 ms (prefix cache) | 3,375 ms (no prefix cache) |
 | answer quality (34 checkable questions) | 100 % | 100 % |
 | KV pool, 16 slots x 262,144 tokens, `--kv-pool-tokens auto` | 1,256,192 tokens in 10.20 GiB (VRAM-bound) | 4,194,304 tokens (every slot's whole context) in 6.22 GiB |
 
+Prefill, `xenithium-bench run --scenario decode,deep-decode` (1 Jan 2027, 4 slots x 131,072, cold TTFT of the document;
+the first version's kernels and the current ones on the same binary by the switches, B / C / B):
+
+| cold TTFT | `XEN_LASTKV=0` | LastKV, first kernels | LastKV, current |
+|---|---|---|---|
+| 31,365 tokens | 3,318 ms (9,455 tok/s) | 5,743 ms (58 %) | 4,066 ms (82 %) |
+| 105,006 tokens | 11,459 ms (9,166 tok/s) | 20,367 ms (56 %) | 14,222 ms (81 %) |
+
+Decode is the same with either kernel set (134 tok/s single stream, 126 / 123 tok/s at 32K / 109K deep; `XEN_LASTKV=0`
+144 / 137 / 135). Of the remaining prefill gap about 4 points are LastKV's piece size: its prefill pieces stay at 2048
+rows (a consumer reads the donor's K / V of earlier pieces only), the base's default is 4096 (`XEN_LASTKV=0` at 2048 rows:
+8,004 instead of 8,307 tok/s at 128K).
+
 LastKV adds work (q_hi and the output adapters, 512-dim keys and values in the donor zone, whose share of the
 selection grows with the context: ~1/3 at 10K, most of it at 128K); it saves KV memory, not time per request. At 16
 slots x 256K the base fits 4 whole-context requests at once, LastKV all 16 with VRAM to spare (~7M tokens would fit).
 
-Planned: the prefill (prefill pieces of 4096 with the window rule kept per 2048, the donor attention and the adapters as
-larger XMX GEMMs; target ~90 % of the base), the decode (fewer, fused launches per consumer; target within ~3 %), and
-prefix-cache snapshots (a slot's ring pages with the donor's and the compressed keys' pages).
+Planned: prefix-cache snapshots (a slot's ring pages with the donor's and the compressed keys' pages), the decode (fewer,
+fused launches per consumer), and the rest of the prefill gap (the donor's P V on int4 V codes, fewer small launches).
