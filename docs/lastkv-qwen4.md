@@ -69,12 +69,18 @@ The positions below 3072 have no donor-zone key; there the consumer's output is 
 xenithium-server --model <bake> --tp 1 --card 0 --kv int8-v4 --slots 4 --context 262144 --kv-pool-tokens auto
 ```
 
-The server detects the LastKV config and logs `LastKV: prefix cache, KV lending and drafters are off`. Limits of this
-version:
+The server detects the LastKV config and logs `LastKV: KV lending, the Tier-2 KV spill and drafters are off`. Limits of
+this version:
 
 - one card (`--tp 1`); split heads; 16 q / 2 kv heads; KV int8, int8-v4 or bf16;
-- no MTP / DFlash drafter, no prefix-cache snapshots, no KV lending or spill (the ring is position-bound);
+- no MTP / DFlash drafter, no KV lending, no Tier-2 KV spill (`--kv-spill-dir`; both move pool pages only);
 - prefill pieces of at most `lastkv_chunk_size` (2048) rows (the server caps `--prefill-chunk`).
+
+The prefix cache works as for Qwen4: a snapshot also carries the slot's whole consumer ring (sink and window pages of the 9
+consumers, 36 MiB at int8-v4: 99 MiB a snapshot instead of 63), restores put it back, and a fork copies only the
+consumers' compressed keys' pages (their K / V come with the ring). `xenithium-probe prefix` passes bit for bit (restore
+after 3,000 other tokens over the slot, fork, restore inside a chunk, restore after the slot decoded past it, live
+resume) at resume points 4,096 and 10,240.
 
 `XEN_LASTKV=0` runs the same bake as a plain Qwen4 (every QSA layer keeps its whole K / V; the adapters are unused):
 the control for any comparison.
@@ -106,7 +112,7 @@ prefill vs after steps) is within 0.1 % at 4K to 48K tokens.
 | single-stream decode | 145 tok/s | 135 tok/s (-7 %) |
 | total decode at 1 / 4 / 16 streams | 143 / 374 / 366 tok/s | 134 / 342 / 335 tok/s |
 | decode at 32K / 105K tokens deep | 138 / 135 tok/s | 127 / 124 tok/s |
-| agent turns 2+, TTFT | 174 ms (prefix cache) | 3,375 ms (no prefix cache) |
+| agent turns 2+, TTFT | 174 ms (prefix cache) | 3,375 ms (no prefix cache in that version; now 202 ms, below) |
 | answer quality (34 checkable questions) | 100 % | 100 % |
 | KV pool, 16 slots x 262,144 tokens, `--kv-pool-tokens auto` | 1,256,192 tokens in 10.20 GiB (VRAM-bound) | 4,194,304 tokens (every slot's whole context) in 6.22 GiB |
 
@@ -127,5 +133,13 @@ LastKV adds work (q_hi and the output adapters, 512-dim keys and values in the d
 selection grows with the context: ~1/3 at 10K, most of it at 128K); it saves KV memory, not time per request. At 16
 slots x 256K the base fits 4 whole-context requests at once, LastKV all 16 with VRAM to spare (~7M tokens would fit).
 
-Planned: prefix-cache snapshots (a slot's ring pages with the donor's and the compressed keys' pages), the decode (fewer,
-fused launches per consumer), and the rest of the prefill gap (the donor's P V on int4 V codes, fewer small launches).
+Prefix cache (`xenithium-bench run --scenario turns,deep-decode`, 1 Jan 2027, prefix cache on with its defaults, 8 GiB):
+
+| | `XEN_LASTKV=0` | LastKV |
+|---|---|---|
+| agent session (16K document, 6 turns), TTFT of turns 2+ (median) | 173 ms | 202 ms |
+| the same 31K / 105K document again (cache hit), TTFT | 38.7 / 52.4 ms | 42.7 / 58.0 ms |
+| snapshots in the store | 129 of 63.4 MiB | 82 of 99.3 MiB |
+
+Planned: the decode (fewer, fused launches per consumer) and the rest of the prefill gap (the donor's P V on int4 V
+codes, fewer small launches).

@@ -120,12 +120,12 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   const auto arch = model::open_arch(mc);
   cfg_ = Config::parse(mc);
   cfg_.apply_moe_topk(opt.moe_topk, opt.moe_topk_norm);  // opt-in; unset = the checkpoint's top-k, nothing changes
-  if (cfg_.lastkv_on()) {  // LastKV v1: one card, prefill pieces within one window, no drafters / prefix snapshots / KV lending
+  if (cfg_.lastkv_on()) {  // LastKV: one card, prefill pieces within one window, no drafters / KV lending (snapshots carry the ring)
     if (nc_ != 1) throw std::invalid_argument("qwen38 model: LastKV runs on one card (XEN_LASTKV=0: the base attention)");
     if (opt.prefill_chunk > cfg_.lastkv.chunk)
       throw std::invalid_argument("qwen38 model: LastKV needs prefill_chunk <= lastkv_chunk_size (" + std::to_string(cfg_.lastkv.chunk) + ")");
-    if (!opt.mtp_dir.empty() || !opt.dflash_dir.empty() || opt.snap_gib > 0 || opt.kv_lend)
-      throw std::invalid_argument("qwen38 model: LastKV v1 runs without drafters, the prefix cache and KV lending");
+    if (!opt.mtp_dir.empty() || !opt.dflash_dir.empty() || opt.kv_lend)
+      throw std::invalid_argument("qwen38 model: LastKV runs without drafters and KV lending");
   }
   if (cfg_.wfmt == ExpertFormat::w8r1) {  // int8-row experts (W8A16): the forms their kernels have
     auto refuse = [](const std::string &what) {
