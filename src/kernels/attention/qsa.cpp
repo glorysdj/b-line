@@ -1994,7 +1994,7 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   const int tpw = pf_tiles();
   const bool whole = split && tpw != 1;
   // (attention batch: rs.part_rows rows at the 8-tile tiling without the split, the selects of its 64-row batches first)
-  const int ba = tpw != 1 && !split && !w.lastkv && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
+  const int ba = tpw != 1 && !split && rs.part_rows > kQsaRowsBatch ? rs.part_rows / kQsaRowsBatch * kQsaRowsBatch : kQsaRowsBatch;
   for (int b = out_from; b < m; b += ba) {
     const int rows = std::min(ba, m - b);
     const SegW pos{words + static_cast<size_t>(b / kM) * word_stride, rec_stride, 0};  // == pos0 + b

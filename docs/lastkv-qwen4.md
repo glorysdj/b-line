@@ -122,10 +122,15 @@ prefill vs after steps) is within 0.1 % at 4K to 48K tokens.
 Prefill, `xenithium-bench run --scenario decode,deep-decode` (1 Jan 2027, 4 slots x 131,072, cold TTFT of the document;
 the first version's kernels and the current ones on the same binary by the switches, B / C / B):
 
-| cold TTFT | `XEN_LASTKV=0` | LastKV, first kernels | LastKV, current |
-|---|---|---|---|
-| 31,365 tokens | 3,318 ms (9,455 tok/s) | 5,743 ms (58 %) | 4,066 ms (82 %) |
-| 105,006 tokens | 11,459 ms (9,166 tok/s) | 20,367 ms (56 %) | 14,222 ms (81 %) |
+| cold TTFT | `XEN_LASTKV=0` | LastKV, first kernels | LastKV, XMX kernels | LastKV, + 256-row batches |
+|---|---|---|---|---|
+| 31,365 tokens | 3,318 ms (9,455 tok/s) | 5,743 ms (58 %) | 4,066 ms (82 %) | 3,924 ms (85 %) |
+| 105,006 tokens | 11,459 ms (9,166 tok/s) | 20,367 ms (56 %) | 14,222 ms (81 %) | 13,570 ms (84 %) |
+
+The last column: LastKV's prefill attention runs 256-row batches (the base's default stays 64; `XEN_QSA_PF_BATCH`
+overrides both). A consumer adds ~10 launches a batch (q_hi, the adapters, the donor attention, the fold), so the small
+batches cost it more than the base; the partials take ~1.6 MB a row (~0.4 GB of scratch at 256 rows). The same bits (10K
+prefill ppl 5.1223, KL 0.030326); the same card the same day at 64 rows: 4,131 / 14,366 ms.
 
 Decode is the same with either kernel set (134 tok/s single stream, 126 / 123 tok/s at 32K / 109K deep; `XEN_LASTKV=0`
 144 / 137 / 135). Of the remaining prefill gap about 4 points are LastKV's piece size: its prefill pieces stay at 2048

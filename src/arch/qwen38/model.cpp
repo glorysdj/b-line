@@ -52,6 +52,7 @@ double since_s(std::chrono::steady_clock::time_point t0) {
 double since_ms(std::chrono::steady_clock::time_point t0) { return since_s(t0) * 1e3; }
 
 constexpr double kGiB = 1073741824.0;
+constexpr int kLkvPfBatch = 256;  // LastKV prefill: rows per attention batch (a multiple of 64; XEN_QSA_PF_BATCH overrides)
 
 // Free VRAM per card (sysman, bytes); empty when any card does not report it.
 std::vector<double> vram_free_per_card(const l0::Loader &loader, const Fabric &fab, int cards) {
@@ -544,7 +545,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
     sc.attn = static_cast<bf16 *>(dev(R8 * qsh.o_k() * 2));
     sc.partial = static_cast<float *>(dev(R8 * H * 4));
     if (qs_.lastkv) {  // LastKV consumers: q_hi and the two-zone tiles' states (qsa_lastkv.cpp)
-      const int lr = std::max(static_cast<int>(R8), k::kQsaRowsBatch);  // decode steps and the prefill's row batches
+      // decode steps and the prefill's row batches (XEN_QSA_PF_BATCH rows: the prefill's attention batches, LastKV's too)
+      int lr = std::max(static_cast<int>(R8), kLkvPfBatch);
+      if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) lr = std::max(lr, static_cast<int>(std::atol(e)));
       sc.lkv_q = static_cast<bf16 *>(dev(k::qsa_lastkv_q_elems(qsh, lr) * 2));
       sc.lkv_part = static_cast<float *>(dev(k::qsa_lastkv_part_floats(qsh, lr) * 4));
       q.wait();
@@ -767,7 +770,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
         // XEN_QSA_PF_BATCH: rows per prefill attention launch (a multiple of 64; default 64): partials for that many rows at
         // the 8-tile tiling (5 slots a row and kv head: ~43.5 KB a row per kv head), and for 64 rows at the decode's tiling
         // (XEN_QSA_PF_TILES=1, 33 slots)
-        size_t pb = B;
+        // (LastKV: 256 by default: its consumers run ~10 more launches a batch; 32K prefill 4,459 -> 4,327 ms on a B70, the
+        // same bits; the partials take ~1.6 MB a row, kLkvPfBatch rows of them in the card's scratch)
+        size_t pb = qs_.lastkv ? std::min(static_cast<size_t>(kLkvPfBatch), (rows + B - 1) / B * B) : B;
         if (const char *e = util::env_value("XEN_QSA_PF_BATCH")) {
           const long v = std::atol(e);
           if (v < static_cast<long>(B) || v % static_cast<long>(B)) throw std::invalid_argument("XEN_QSA_PF_BATCH: a multiple of 64 rows");
