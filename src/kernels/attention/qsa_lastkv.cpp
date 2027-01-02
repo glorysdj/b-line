@@ -58,26 +58,6 @@ inline float v_at(const uint8_t *v, const float *vs, size_t slot, int d) {
   }
 }
 
-// The row's selection: count and the position of its lt-th token (as qsa.cpp's attn: every block below 513, else sel).
-struct RowSel {
-  int p, nblk, nsel, ntok;
-  bool every;
-};
-inline RowSel row_sel(int p, const int32_t *sel_n, int r) {
-  RowSel s;
-  s.p = p;
-  s.nblk = (p + 1) / kQsaCompress;
-  s.every = s.nblk <= kQsaTopBlocks;
-  s.nsel = s.every ? s.nblk : sel_n[r];
-  s.ntok = s.nsel * kQsaCompress + (p + 1 - s.nblk * kQsaCompress);
-  return s;
-}
-inline int sel_tok(const RowSel &s, const int32_t *sel, int r, int lt) {
-  if (s.every) return lt;
-  if (lt < s.nsel * kQsaCompress) return sel[r * kQsaTopBlocks + lt / kQsaCompress] * kQsaCompress + (lt % kQsaCompress);
-  return s.nblk * kQsaCompress + (lt - s.nsel * kQsaCompress);
-}
-
 template <QsaKv KV>
 class LkvAttnK;
 class LkvPreK;
